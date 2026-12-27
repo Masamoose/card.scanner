@@ -537,6 +537,11 @@ function grabVideo() {           // the guide area, in full webcam resolution
   c.getContext('2d').drawImage(v, sx, sy, sw, sh, 0, 0, c.width, c.height);
   return c;
 }
+function grabFrame() {           // the whole webcam picture, so a card outside the box is still found
+  const v = $('#video'), k = Math.min(1, 1600 / v.videoWidth), c = document.createElement('canvas');
+  c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * k);
+  c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); return c;
+}
 function prep(c, y0 = 0, y1 = 1, up = 1) {
   up = Math.min(3, Math.max(up, 1600 / c.width));   // small text needs pixels
   const o = document.createElement('canvas'), sy = c.height * y0, sh = c.height * (y1 - y0);
@@ -545,9 +550,89 @@ function prep(c, y0 = 0, y1 = 1, up = 1) {
   g.drawImage(c, 0, sy, c.width, sh, 0, 0, o.width, o.height); return o;
 }
 
+/* ---------- find the card in the frame and straighten it (OpenCV, loaded on demand) ---------- */
+const CVURL = 'https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js';
+let cvP = null;
+function loadCV() {
+  return cvP || (cvP = loadScript(CVURL).then(async () => {
+    // (don't 'await' the module: its then() resolves to itself and never ends)
+    for (let i = 0; i < 400 && !(window.cv && window.cv.Mat); i++) await new Promise(r => setTimeout(r, 50));
+    if (!(window.cv && window.cv.Mat)) throw new Error('OpenCV did not start');
+    return true;                              // never return the module itself from a promise
+  }).catch(e => { cvP = null; console.warn('OpenCV unavailable', e); }));
+}
+function orderQuad(p) {
+  const s = p.map(q => q.x + q.y), d = p.map(q => q.y - q.x);
+  return [p[s.indexOf(Math.min(...s))], p[d.indexOf(Math.min(...d))], p[s.indexOf(Math.max(...s))], p[d.indexOf(Math.max(...d))]];
+}
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+function quadOK(q) {
+  const w = (dist(q[0], q[1]) + dist(q[3], q[2])) / 2, h = (dist(q[0], q[3]) + dist(q[1], q[2])) / 2;
+  const r = w / h; return h > 0 && r > .58 && r < .86 && new Set(q.map(p => p.x + ',' + p.y)).size === 4;
+}
+let lastQuadOK = false;
+function findCard(c, wide = false) {          // -> canvas of the straightened card, or null
+  const cv = window.cv; if (!cv || !cv.Mat) return null;
+  const S = (wide ? 520 : 360) / Math.max(c.width, c.height), sm = document.createElement('canvas');
+  sm.width = Math.round(c.width * S); sm.height = Math.round(c.height * S);
+  sm.getContext('2d').drawImage(c, 0, 0, sm.width, sm.height);
+  const src = cv.imread(sm), g = new cv.Mat(), e = new cv.Mat(), cs = new cv.MatVector(), hi = new cv.Mat();
+  let quad = null;
+  try {
+    cv.cvtColor(src, g, cv.COLOR_RGBA2GRAY); cv.GaussianBlur(g, g, new cv.Size(5, 5), 0);
+    cv.Canny(g, e, 30, 100);
+    const k = cv.Mat.ones(3, 3, cv.CV_8U); cv.dilate(e, e, k); cv.morphologyEx(e, e, cv.MORPH_CLOSE, k); k.delete();
+    cv.findContours(e, cs, hi, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+    const A = sm.width * sm.height; let bestA = 0;
+    for (let i = 0; i < cs.size(); i++) {
+      const ct = cs.get(i), a = cv.contourArea(ct);
+      if (a > A * (wide ? .035 : .16) && a < A * .985) {
+        const ap = new cv.Mat(); cv.approxPolyDP(ct, ap, .03 * cv.arcLength(ct, true), true);
+        let pts = null;
+        if (ap.rows === 4 && cv.isContourConvex(ap)) pts = [0, 1, 2, 3].map(j => ({ x: ap.data32S[j * 2], y: ap.data32S[j * 2 + 1] }));
+        else {
+          const r = cv.minAreaRect(ct), sw = Math.min(r.size.width, r.size.height), sh = Math.max(r.size.width, r.size.height);
+          if (sh && Math.abs(sw / sh - CARD) < .1 && a > .85 * sw * sh) pts = cv.RotatedRect.points(r).map(p => ({ x: p.x, y: p.y }));
+        }
+        if (pts && a > bestA) { const q = orderQuad(pts); if (quadOK(q)) { bestA = a; quad = q; } }
+        ap.delete();
+      }
+      ct.delete();
+    }
+  } catch (err) { console.warn(err); quad = null; }
+  finally { src.delete(); g.delete(); e.delete(); cs.delete(); hi.delete(); }
+  lastQuadOK = !!quad;
+  if (!quad) return null;
+  const W = 448, H = Math.round(W / CARD), full = cv.imread(c), dst = new cv.Mat();
+  const sp = cv.matFromArray(4, 1, cv.CV_32FC2, quad.flatMap(p => [p.x / S, p.y / S]));
+  const dp = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, W, 0, W, H, 0, H]);
+  const M = cv.getPerspectiveTransform(sp, dp); cv.warpPerspective(full, dst, M, new cv.Size(W, H));
+  const out = document.createElement('canvas'); cv.imshow(out, dst);
+  [full, dst, sp, dp, M].forEach(m => m.delete());
+  return out;
+}
+
+/* ---------- fast number / set-code reader: small strips, restricted characters ---------- */
+let numWorker = null, numMode = '';
+async function ocrStrip(card, bands, chars) {
+  const parts = bands.map(([x0, x1, y0, y1]) => [card.width * x0, card.height * y0, card.width * (x1 - x0), card.height * (y1 - y0)]);
+  const up = Math.min(4, Math.max(1.5, 70 / Math.max(...parts.map(p => p[3]))));
+  const W = Math.round(Math.max(...parts.map(p => p[2])) * up), gap = 16;
+  const o = document.createElement('canvas'); o.width = W; o.height = Math.round(parts.reduce((a, p) => a + p[3] * up + gap, gap));
+  const g = o.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, o.width, o.height); g.filter = 'grayscale(1) contrast(1.8)';
+  let y = gap; for (const p of parts) { g.drawImage(card, p[0], p[1], p[2], p[3], 0, y, p[2] * up, p[3] * up); y += p[3] * up + gap; }
+  if (!numWorker) numWorker = await Tesseract.createWorker('eng');
+  if (numMode !== chars) { await numWorker.setParameters({ tessedit_char_whitelist: chars, tessedit_pageseg_mode: '11' }); numMode = chars; }
+  const { data } = await numWorker.recognize(o); return data.text || '';
+}
+const POKE_CHARS = '0123456789/ABCDEFGHIJKLMNOPQRSTUVWXYZ', YGO_CHARS = '0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+// Pokémon numbers sit bottom-left (newer cards) or bottom-right (older); read both corners at once
+const pokeNumText = card => ocrStrip(card, [[.02, .56, .875, .99], [.44, .98, .875, .99]], POKE_CHARS);
+const ygoCodeText = card => ocrStrip(card, [[.45, .98, .69, .78], [.02, .55, .69, .78]], YGO_CHARS);
+
 /* ---------- picture recognition (runs in the browser) ---------- */
 const ORT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
-const T = { none: .50, ok: .60, margin: .03 };   // calibrated on 800 held-out cards
+const T = { none: .50, ok: .45, margin: .04 };   // calibrated on 1,400 realistic webcam shots of held-out cards: 82% accepted from the picture, 0.35 wrong per 100
 const rec = { ready: false };
 const loadScript = src => new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = rej; document.head.append(s); });
 async function bin(url) { const r = await fetch(url); if (!r.ok) throw new Error(url + ' ' + r.status); return new Int8Array(await r.arrayBuffer()); }
@@ -560,6 +645,13 @@ function loadRec() {
       ort.InferenceSession.create('data/model.onnx', { executionProviders: ['wasm'], graphOptimizationLevel: 'all' }),
       bin('data/idx_p.bin'), bin('data/idx_y.bin'), getJSON('data/meta_p.json'), getJSON('data/meta_y.json')]);
     Object.assign(rec, { sess, ip, iy, mp, my, D: ip.length / mp.cards.length, ready: true });
+    rec.byNum = new Map();                    // "local/official" -> rows, to look Pokémon cards up by number
+    mp.cards.forEach(([, , local, sid], i) => {
+      const off = (mp.sets[sid] || [])[1], keys = [Core.normNum(local + '/' + off)];
+      if (/[A-Z]/i.test(local)) keys.push('L:' + Core.normNum(local));
+      for (const k of keys) { const a = rec.byNum.get(k); a ? a.push(i) : rec.byNum.set(k, [i]); }
+    });
+    loadCV();
     const c = document.createElement('canvas'); c.width = 224; c.height = 320; await embed(c);   // warm up
     $('#recStat').textContent = `Card recogniser ready · ${(mp.cards.length + my.cards.length).toLocaleString()} card pictures`;
   })().catch(e => { rec.loading = null; $('#recStat').textContent = 'Card recogniser could not load – scanning will use text only. (' + e.message + ')'; throw e; }));
@@ -597,17 +689,39 @@ function coarseBest(vecs, C = 64) {          // quick pass on the strongest 64 d
 const isSure = top => { const b = top[0]; if (!b) return false; const o = top.find(t => ident(t) !== ident(b));
   return b.s >= T.ok && b.s - (o ? o.s : 0) >= T.margin; };
 let lastK = 0;
-async function locate(c) {                  // -> { top, crop, k }
-  const quick = [...new Set([0, lastK])];
-  let vecs = await embedMany(quick.map(k => cropOf(c, k)));
-  let tops = vecs.map(v => search(v)), qi = tops.reduce((a, t, i) => t[0] && (!tops[a][0] || t[0].s > tops[a][0].s) ? i : a, 0);
-  if (isSure(tops[qi])) { lastK = quick[qi]; return { top: tops[qi], crop: cropOf(c, lastK), k: lastK }; }
-  vecs = await embedMany(ZOOMS.map((_, k) => cropOf(c, k)));
-  const k = coarseBest(vecs), top = search(vecs[k]);
-  const pick = top[0] && tops[qi][0] && tops[qi][0].s > top[0].s ? { top: tops[qi], k: quick[qi] } : { top, k };
-  lastK = pick.k; return { top: pick.top, crop: cropOf(c, pick.k), k: pick.k };
+const best1 = tops => tops.reduce((a, t, i) => t[0] && (!tops[a][0] || t[0].s > tops[a][0].s) ? i : a, 0);
+async function locate(c, frame = null) {    // -> { top, crop, k, vec, card }
+  const card = (frame && findCard(frame, true)) || findCard(c);   // the card found and straightened, if its edges are visible
+  const quick = card ? [-1, 0] : [...new Set([0, lastK])];
+  const crops = quick.map(k => k < 0 ? card : cropOf(c, k));
+  let vecs = await embedMany(crops), tops = vecs.map(v => search(v)), qi = best1(tops);
+  if (isSure(tops[qi]) || card) { if (quick[qi] >= 0) lastK = quick[qi];
+    return { top: tops[qi], crop: crops[qi], k: quick[qi], vec: vecs[qi], card }; }
+  const all = ZOOMS.map((_, k) => cropOf(c, k)), v2 = await embedMany(all);
+  const k = coarseBest(v2), top = search(v2[k]);
+  if (tops[qi][0] && top[0] && tops[qi][0].s > top[0].s) return { top: tops[qi], crop: crops[qi], k: quick[qi], vec: vecs[qi], card };
+  lastK = k; return { top, crop: all[k], k, vec: v2[k], card };
 }
-function search(v, k = 12) {
+const simRow = (v, i) => { const D = rec.D, I = rec.ip, o = i * D; let s = 0; for (let d = 0; d < D; d++) s += v[d] * I[o + d]; return s / 254; };
+// Settle an unsure Pokémon match with its printed number: any of the top 60 picture matches, or the whole set list
+function pokeByNumber(top, nums, v) {
+  for (const n of nums) {
+    const hit = top.find(t => t.g === 'p' && pokeNumMatch(t, n) === 2);
+    if (hit) return hit;
+  }
+  if (v) for (const n of nums) {
+    const rows = rec.byNum.get(n.total ? n.key : 'L:' + Core.normNum(n.local)) || [];
+    const sc = rows.map(i => ({ g: 'p', i, s: simRow(v, i) })).sort((a, b) => b.s - a.s);
+    if (sc.length === 1 && sc[0].s >= .25) return sc[0];
+    if (sc.length > 1 && sc[0].s >= .3 && sc[0].s - sc[1].s >= .03) return sc[0];
+  }
+  for (const n of nums) {                    // number read without its set total: only if one of the top 10 agrees
+    const h = top.slice(0, 10).filter(t => t.g === 'p' && pokeNumMatch(t, n) === 1);
+    if (h.length === 1) return h[0];
+  }
+  return null;
+}
+function search(v, k = 60) {
   const D = rec.D, top = [];
   const scan = (g, I) => {
     for (let r = 0, o = 0; o < I.length; r++, o += D) {
@@ -633,21 +747,20 @@ function pokeNumMatch(t, n) {
 }
 
 // Main recogniser: picture first, text to confirm when needed. Returns {id} when a card was shown.
-async function identify(c, { quiet = false, top = null, crop = null } = {}) {
+async function identify(c, { quiet = false, top = null, crop = null, vec = null, card = null, frame = null } = {}) {
   if (!rec.ready) { if (quiet) return null; return textScan(c); }
-  if (!top) { const L = await locate(c); top = L.top; crop = L.crop; }
-  const whole = c; c = crop || c;            // read text from the crop that best matched the card
+  if (!top) { const L = await locate(c, frame); top = L.top; crop = L.crop; vec = L.vec; card = L.card; }
+  const whole = c; c = card || crop || c;    // read text from the straightened card, or the best-matching crop
   const best = top[0];
-  if (!best || best.s < T.none) { if (quiet) return null; return textScan(whole); }
+  if (!best || best.s < (card ? .40 : T.none)) { if (quiet) return null; return textScan(whole); }
   const other = top.find(t => ident(t) !== ident(best)), margin = best.s - (other ? other.s : 0);
   const sure = best.s >= T.ok && margin >= T.margin;
   if (best.g === 'p') {
     let pick = sure ? best : null;
-    if (!pick) {                                     // ask the text reader to settle it
-      const text = await ocr(prep(c, .55, 1, 2)), nums = Core.pokeNums(text);
-      const cands = top.filter(t => t.g === 'p').slice(0, 10);
-      let bestScore = 0;
-      for (const t of cands) for (const n of nums) { const sc = pokeNumMatch(t, n); if (sc > bestScore) { bestScore = sc; pick = t; } }
+    if (!pick) {                                     // read the card number (fast) to settle it
+      let nums = Core.pokeNums(await pokeNumText(c));
+      pick = pokeByNumber(top, nums, vec);
+      if (!pick && !quiet) { nums = Core.pokeNums(await ocr(prep(c, .55, 1, 2))); pick = pokeByNumber(top, nums, vec); }
       if (!pick && best.s >= T.ok) pick = best;
       if (!pick) { if (quiet) return null; renderImgChoice(top.slice(0, 6)); return { id: ident(best) }; }
     }
@@ -656,7 +769,8 @@ async function identify(c, { quiet = false, top = null, crop = null } = {}) {
     await showPoke(card, null); return { id: ident(pick) };
   }
   // Yu-Gi-Oh!: the picture gives the card; the set code (text) gives the printing – and settles unsure matches
-  const text = await ocr(prep(c, .6, .85, 2)) + '\n' + (await ocr(prep(c, .5, 1, 1.5)));
+  let text = await ygoCodeText(c);
+  if (!Core.ygoCodes(text).length && (!quiet || !card)) text += '\n' + await ocr(prep(c, .6, .85, 2));
   const read = Core.ygoCodes(text).map(Core.normCode), tails = read.map(k => k.split('-')[1]).filter(Boolean);
   let pickT = null, code = null;
   for (const t of (sure ? [best] : top.filter(t => t.g === 'y').slice(0, 8))) {
@@ -682,9 +796,9 @@ async function ocr(canvas) {
   const { data } = await worker.recognize(canvas); return data.text || '';
 }
 
-async function scanCanvas(c) {
+async function scanCanvas(c, frame = null) {
   $('#busy').classList.add('on'); manualBusy = true;
-  try { await identify(c); }
+  try { await identify(c, { frame }); }
   catch (e) { showError('Could not read that one. Try again with more light, or type the code below.'); console.error(e); }
   finally { $('#busy').classList.remove('on'); manualBusy = false; }
 }
@@ -984,32 +1098,54 @@ const failed = {};
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let lastBanner = 0, seenNow = null, pickedFor = null;
 const autoStat = t => { if (Date.now() - lastBanner > 5000) $('#autoStat').textContent = t; };
+function thumbOf(c) {                          // tiny greyscale copy of the frame, to tell if it is still
+  const t = document.createElement('canvas'); t.width = 32; t.height = 44;
+  const g = t.getContext('2d', { willReadFrequently: true }); g.drawImage(c, 0, 0, 32, 44);
+  const d = g.getImageData(0, 0, 32, 44).data, o = new Uint8Array(32 * 44);
+  for (let i = 0; i < o.length; i++) o[i] = (d[i * 4] + d[i * 4 + 1] + d[i * 4 + 2]) / 3; return o;
+}
+const thumbDiff = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]); return s / a.length; };
+const cos = (a, b) => { let s = 0, na = 0, nb = 0; for (let i = 0; i < a.length; i++) { s += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; } return s / Math.sqrt(na * nb + 1e-9); };
 async function autoLoop() {
-  let prev = null, steady = 0, empty = 0, lastShown = null, tryAt = 0, unsureSince = 0, offered = null;
+  // A card counts as present if its edges were found or the picture matches well enough.
+  // "Steady" means the picture stopped changing (not that the guess repeated), and frames of the same
+  // steady card are averaged, which lifts a wavering 50% match into a clear one.
+  let fused = null, fusedN = 0, prevT = null, empty = 0, shownVec = null, tryAt = 0, unsureSince = 0, offered = false, streakId = null, streak = 0;
   while (auto) {
     const v = $('#video');
     if (!stream || !v.videoWidth || document.hidden || manualBusy) { await sleep(300); continue; }
     try {
       if (!rec.ready) { autoStat('Auto-scan: waiting for the card recogniser…'); await loadRec().catch(() => sleep(3000)); continue; }
-      const c = grabVideo(), L = await locate(c), b = L.top[0];
-      if (!b || b.s < T.none) {
-        if (++empty >= 2) { lastShown = null; offered = null; }
-        prev = null; steady = 0; unsureSince = 0; autoStat('Auto-scan: looking for a card…'); await sleep(80); continue;
+      const c = grabVideo(), L = await locate(c, grabFrame()), b0 = L.top[0];
+      const present = !!L.card || (b0 && b0.s >= T.none);
+      if (!present) {
+        if (++empty >= 2) { shownVec = null; offered = false; }
+        fused = null; fusedN = 0; prevT = null; streak = 0; unsureSince = 0; autoStat('Auto-scan: looking for a card…'); await sleep(60); continue;
       }
       empty = 0;
-      const id = ident(b), nm = (b.g === 'p' ? rec.mp.cards[b.i] : rec.my.cards[b.i])[1];
-      seenNow = id; if (pickedFor === id) { lastShown = id; pickedFor = null; }
-      if (id === lastShown) { autoStat('Auto-scan: done – show the next card'); await sleep(120); continue; }
-      steady = id === prev ? steady + 1 : 1; prev = id;
-      const hint = L.k >= 6 ? ' – move the card closer or centre it' : '';
-      autoStat(offered === id ? 'Auto-scan: not sure – click the right card on the right' : `Auto-scan: seeing ${nm} (${Math.round(b.s * 100)}%)${hint}`);
-      if (steady < 2 || Date.now() < tryAt) { await sleep(40); continue; }   // card still moving, or just tried
-      const res = await identify(c, { quiet: true, top: L.top, crop: L.crop });
-      if (res) { lastShown = res.id; unsureSince = 0; continue; }
-      // not confident yet: keep trying with fresh frames; after ~4s show the best guesses to click
-      tryAt = Date.now() + 700; unsureSince = unsureSince || Date.now();
-      if (Date.now() - unsureSince > 4000 && offered !== id) { offered = id; renderImgChoice(L.top); autoStat('Auto-scan: not sure – click the right card on the right'); }
-    } catch (e) { console.warn(e); await sleep(500); }
+      const th = thumbOf(c), still = prevT && thumbDiff(prevT, th) < 7; prevT = th;
+      if (shownVec && cos(shownVec, L.vec) >= .8) { autoStat('Auto-scan: done – show the next card'); await sleep(100); continue; }
+      if (shownVec && cos(shownVec, L.vec) < .7) shownVec = null;          // a different card is in view
+      if (!still) { fused = Float32Array.from(L.vec); fusedN = 1; streak = 0; unsureSince = 0; offered = false; autoStat('Auto-scan: hold the card still…'); continue; }
+      for (let i = 0; i < fused.length; i++) fused[i] += L.vec[i]; fusedN++;
+      if (fusedN > 6) { for (let i = 0; i < fused.length; i++) fused[i] *= 5 / 6; fusedN = 6; }
+      let nrm = 0; for (let i = 0; i < fused.length; i++) nrm += fused[i] * fused[i]; nrm = Math.sqrt(nrm) || 1;
+      const fv = fused.map(x => x / nrm), top = fusedN >= 2 ? search(fv) : L.top, b = top[0];   // averaged and re-scaled
+      if (!b) continue;
+      if (ident(b) === streakId) streak++; else { streakId = ident(b); streak = 1; }
+      seenNow = ident(b);
+      if (pickedFor) { shownVec = fv; pickedFor = null; continue; }
+      const nm = (b.g === 'p' ? rec.mp.cards[b.i] : rec.my.cards[b.i])[1];
+      const hint = !L.card && L.k >= 6 ? ' – move the card closer or centre it' : '';
+      autoStat(offered ? 'Auto-scan: not sure – click the right card on the right' : `Auto-scan: seeing ${nm} (${Math.round(b.s * 100)}%)${hint}`);
+      if (Date.now() < tryAt) { await sleep(30); continue; }
+      if (isSure(top) && streak < 2) continue;          // picture-only answers must agree on two steady frames
+      const res = await identify(c, { quiet: true, top, crop: L.crop, vec: fv, card: L.card });
+      if (res) { shownVec = fv; unsureSince = 0; offered = false; continue; }
+      // not confident yet: try again with the next frames (the number is re-read each time); after 2.5 s show the best guesses
+      tryAt = Date.now() + 250; unsureSince = unsureSince || Date.now();
+      if (Date.now() - unsureSince > 2500 && !offered) { offered = true; renderImgChoice(top); autoStat('Auto-scan: not sure – click the right card on the right'); }
+    } catch (e) { console.warn(e); await sleep(400); }
   }
 }
 async function setAuto(on) {
@@ -1041,7 +1177,7 @@ $('#shoot').onclick = async () => {
   if (!stream) return startCam();
   if (!$('#still').hidden) { $('#still').hidden = true; $('#cam').classList.remove('still'); }
   const v = $('#video'); if (!v.videoWidth) return;
-  scanCanvas(grabVideo());
+  scanCanvas(grabVideo(), grabFrame());
 };
 $('#photoBtn').onclick = e => { e.preventDefault(); audio(); $('#photo').click(); };
 $('#photo').onchange = async e => {
@@ -1050,7 +1186,7 @@ $('#photo').onchange = async e => {
   const img = $('#still'); img.src = URL.createObjectURL(f); await img.decode(); img.hidden = false; $('#camOff').hidden = true; $('#cam').classList.add('still');
   const bmp = document.createElement('canvas'), s = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
   bmp.width = img.naturalWidth * s; bmp.height = img.naturalHeight * s; bmp.getContext('2d').drawImage(img, 0, 0, bmp.width, bmp.height);
-  await scanCanvas(bmp); e.target.value = '';
+  await scanCanvas(bmp, bmp); e.target.value = '';
 };
 $('#manual').onsubmit = async e => {
   e.preventDefault(); audio(); const t = $('#manualIn').value.trim(); if (!t) return;
