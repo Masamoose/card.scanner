@@ -626,6 +626,56 @@ async function ocrStrip(card, bands, chars) {
   const { data } = await numWorker.recognize(o); return data.text || '';
 }
 const POKE_CHARS = '0123456789/ABCDEFGHIJKLMNOPQRSTUVWXYZ', YGO_CHARS = '0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+// Pokémon card number, tuned on real webcam frames: a tight strip at the bottom of the card (left and right corners),
+// enlarged 3x, read as a block of digits. Passes: normal, inverted (white numbers on dark cards), black-and-white.
+function numBands(card, mode) {
+  const list = mode === 'bw' ? [[.08, .45, .9, .955], [.55, .92, .9, .955]] : [[0, .55, .885, .965], [.45, 1, .885, .965]], gap = 30;
+  const up = 3;
+  const parts = list.map(([x0, x1, y0, y1]) => [card.width * x0, card.height * y0, card.width * (x1 - x0), card.height * (y1 - y0)]);
+  const o = document.createElement('canvas'); o.width = Math.round(Math.max(...parts.map(p => p[2])) * up) + 40;
+  o.height = Math.round(parts.reduce((a, p) => a + p[3] * up + gap, gap));
+  const g = o.getContext('2d', { willReadFrequently: true }); g.fillStyle = mode === 'inv' ? '#000' : '#fff'; g.fillRect(0, 0, o.width, o.height);
+  g.imageSmoothingQuality = 'high'; g.filter = mode === 'inv' ? 'grayscale(1) contrast(1.8) invert(1)' : 'grayscale(1) contrast(1.8)';
+  let y = gap; for (const p of parts) { g.drawImage(card, p[0], p[1], p[2], p[3], 20, y, p[2] * up, p[3] * up); y += p[3] * up + gap; }
+  if (mode === 'bw') {                         // local threshold: dark strokes against their surroundings
+    g.filter = 'none'; const W = o.width, H = o.height, d = g.getImageData(0, 0, W, H), px = d.data, r = 12;
+    const L = new Float32Array(W * H); for (let i = 0; i < L.length; i++) L[i] = px[i * 4];
+    const I = new Float64Array((W + 1) * (H + 1));
+    for (let yy = 0; yy < H; yy++) { let s = 0; for (let x = 0; x < W; x++) { s += L[yy * W + x]; I[(yy + 1) * (W + 1) + x + 1] = I[yy * (W + 1) + x + 1] + s; } }
+    for (let yy = 0; yy < H; yy++) for (let x = 0; x < W; x++) {
+      const x0 = Math.max(0, x - r), x1 = Math.min(W, x + r), y0 = Math.max(0, yy - r), y1 = Math.min(H, yy + r);
+      const m = (I[y1 * (W + 1) + x1] - I[y0 * (W + 1) + x1] - I[y1 * (W + 1) + x0] + I[y0 * (W + 1) + x0]) / ((x1 - x0) * (y1 - y0));
+      const v = L[yy * W + x] < m - 8 ? 0 : 255, i = (yy * W + x) * 4; px[i] = px[i + 1] = px[i + 2] = v; }
+    g.putImageData(d, 0, 0);
+  }
+  return o;
+}
+// turn what was read into real card numbers: "124/191", or "0837159" where the slash was misread as 7, 1 or 4
+function numKeys(text) {
+  const out = new Map(), add = (l, t, clean) => { const k = Core.normNum(l + '/' + t); if (rec.byNum.has(k) && !(out.get(k) > clean)) out.set(k, clean ? 2 : 1); };
+  for (const m of text.matchAll(/(\d{1,3})\s?\/\s?(\d{2,3})/g)) add(m[1], m[2], true);
+  for (const m of text.matchAll(/\d{5,12}/g)) { const d = m[0];       // stray digits either side are common (symbols, borders)
+    for (let i = 0; i <= Math.min(2, d.length - 5); i++) for (let a = 1; a <= 3; a++) for (const sep of [0, 1]) for (const tl of [2, 3]) {
+      const j = i + a; if (sep && !'714'.includes(d[j])) continue;
+      const rest = d.slice(j + sep); if (rest.length < tl || rest.length > tl + 2) continue;
+      add(d.slice(i, j), rest.slice(0, tl), false); } }
+  return out;                                  // key -> 2 (read cleanly) or 1 (repaired)
+}
+// three digit readers working in parallel, one per pass
+let digitWorkers = null;
+function getDigitWorkers() {
+  return digitWorkers || (digitWorkers = Promise.all([0, 1, 2].map(async () => {
+    const w = await Tesseract.createWorker('eng');
+    await w.setParameters({ tessedit_char_whitelist: '0123456789/', tessedit_pageseg_mode: '6' }); return w;
+  })).catch(e => { digitWorkers = null; throw e; }));
+}
+async function readPokeNumber(card, passes = 3) {
+  const ws = await getDigitWorkers(), modes = ['norm', 'bw', 'inv'].slice(0, passes);
+  const texts = await Promise.all(modes.map((m, i) => ws[i].recognize(numBands(card, m)).then(r => r.data.text || '').catch(() => '')));
+  const keys = new Map();
+  for (const t of texts) for (const [k, q] of numKeys(t)) keys.set(k, Math.max(q, keys.get(k) || 0));
+  return keys;
+}
 // Pokémon numbers sit bottom-left (newer cards) or bottom-right (older); read both corners at once
 const pokeNumText = card => ocrStrip(card, [[.02, .56, .875, .99], [.44, .98, .875, .99]], POKE_CHARS);
 const ygoCodeText = card => ocrStrip(card, [[.45, .98, .69, .78], [.02, .55, .69, .78]], YGO_CHARS);
@@ -651,7 +701,7 @@ function loadRec() {
       if (/[A-Z]/i.test(local)) keys.push('L:' + Core.normNum(local));
       for (const k of keys) { const a = rec.byNum.get(k); a ? a.push(i) : rec.byNum.set(k, [i]); }
     });
-    loadCV();
+    loadCV(); getDigitWorkers().catch(() => {});
     const c = document.createElement('canvas'); c.width = 224; c.height = 320; await embed(c);   // warm up
     $('#recStat').textContent = `Card recogniser ready · ${(mp.cards.length + my.cards.length).toLocaleString()} card pictures`;
   })().catch(e => { rec.loading = null; $('#recStat').textContent = 'Card recogniser could not load – scanning will use text only. (' + e.message + ')'; throw e; }));
@@ -702,6 +752,21 @@ async function locate(c, frame = null) {    // -> { top, crop, k, vec, card }
   if (tops[qi][0] && top[0] && tops[qi][0].s > top[0].s) return { top: tops[qi], crop: crops[qi], k: quick[qi], vec: vecs[qi], card };
   lastK = k; return { top, crop: all[k], k, vec: v2[k], card };
 }
+// choose the card for the numbers read: the printed number narrows it to a few cards, the picture picks among them
+let lastKeyRead = null;
+function pokeFromKeys(keys, top, v, quiet) {
+  if (!keys.size || !v) return null;
+  const inTop = new Set(top.filter(t => t.g === 'p').slice(0, 60).map(t => t.i));
+  const cands = [];
+  for (const [k, q] of keys) for (const i of rec.byNum.get(k)) { const s = simRow(v, i);
+    if (inTop.has(i) || s >= (q === 2 ? .03 : .10)) cands.push({ g: 'p', i, s, q, k, top: inTop.has(i) }); }   // the picture must not contradict it
+  if (!cands.length) return null;
+  cands.sort((a, b) => (b.top - a.top) || (b.q - a.q) || (b.s - a.s));
+  const c = cands[0], seenTwice = lastKeyRead === c.k; lastKeyRead = c.k;
+  // accept if the picture agrees, or the number was read cleanly, or (in auto-scan) the same number was read twice
+  if (c.top || seenTwice || !quiet || (c.q === 2 && c.s >= .08)) return c;
+  return null;
+}
 const simRow = (v, i) => { const D = rec.D, I = rec.ip, o = i * D; let s = 0; for (let d = 0; d < D; d++) s += v[d] * I[o + d]; return s / 254; };
 // Settle an unsure Pokémon match with its printed number: any of the top 60 picture matches, or the whole set list
 function pokeByNumber(top, nums, v) {
@@ -747,26 +812,37 @@ function pokeNumMatch(t, n) {
 }
 
 // Main recogniser: picture first, text to confirm when needed. Returns {id} when a card was shown.
-async function identify(c, { quiet = false, top = null, crop = null, vec = null, card = null, frame = null } = {}) {
+async function identify(c, { quiet = false, top = null, crop = null, vec = null, card = null, frame = null, streak = 0 } = {}) {
   if (!rec.ready) { if (quiet) return null; return textScan(c); }
   if (!top) { const L = await locate(c, frame); top = L.top; crop = L.crop; vec = L.vec; card = L.card; }
   const whole = c; c = card || crop || c;    // read text from the straightened card, or the best-matching crop
   const best = top[0];
-  if (!best || best.s < (card ? .40 : T.none)) { if (quiet) return null; return textScan(whole); }
+  const pokeOK = state.game !== 'ygo', number = async (img, passes) => pokeOK ? readPokeNumber(img, passes) : new Map();
+  if (!best || best.s < .30) {               // the picture can't place it: let the printed number decide
+    if (pokeOK) { let k = await number(whole, 3); if (!k.size && whole !== c) k = await number(c, 3);
+      const p = pokeFromKeys(k, top, vec, quiet); if (p) return showPokeRow(p, quiet); }
+    if (quiet) return null; return textScan(whole);
+  }
   const other = top.find(t => ident(t) !== ident(best)), margin = best.s - (other ? other.s : 0);
   const sure = best.s >= T.ok && margin >= T.margin;
-  if (best.g === 'p') {
-    let pick = sure ? best : null;
-    if (!pick) {                                     // read the card number (fast) to settle it
-      let nums = Core.pokeNums(await pokeNumText(c));
-      pick = pokeByNumber(top, nums, vec);
-      if (!pick && !quiet) { nums = Core.pokeNums(await ocr(prep(c, .55, 1, 2))); pick = pokeByNumber(top, nums, vec); }
-      if (!pick && best.s >= T.ok) pick = best;
-      if (!pick) { if (quiet) return null; renderImgChoice(top.slice(0, 6)); return { id: ident(best) }; }
+  if (best.g === 'p' || (pokeOK && !sure)) {
+    // Pokémon: the printed number has the final say; the picture picks among the cards with that number
+    let keys = await number(whole, sure ? 1 : 3);                   // the guide box first: the card is fitted to it
+    if (!keys.size && whole !== c) keys = await number(c, sure ? 1 : 3);
+    let pick = pokeFromKeys(keys, top, vec, quiet);
+    const clean = [...keys].filter(([, q]) => q === 2).map(([k]) => k);      // only a cleanly read number may overrule the picture
+    const contradicts = clean.length && !clean.some(k => rec.byNum.get(k).includes(best.i));
+    // number unreadable: trust a 45%+ picture that leads clearly, or that has stayed top for four steady frames
+    const nmOf = t => (t.g === 'p' ? rec.mp.cards[t.i] : rec.my.cards[t.i])[1];
+    const otherName = top.find(t => nmOf(t) !== nmOf(best)), nameMargin = best.s - (otherName ? otherName.s : 0);
+    if (!pick && best.g === 'p' && !contradicts && best.s >= T.ok && (margin >= .02 || streak >= 4 || nameMargin >= .06)) pick = best;
+    if (pick) return showPokeRow(pick, quiet);
+    if (best.g === 'p') {
+      if (quiet) return null;
+      const nums = Core.pokeNums(await ocr(prep(whole, .55, 1, 2))); pick = pokeByNumber(top, nums, vec);
+      if (pick) return showPokeRow(pick, quiet);
+      renderImgChoice(top.slice(0, 6)); return { id: ident(best) };
     }
-    const card = await getJSON('https://api.tcgdex.net/v2/en/cards/' + encodeURIComponent(rec.mp.cards[pick.i][0])).catch(() => null);
-    if (!card) { if (!quiet) showError('Recognised the card but could not fetch its details – check your internet connection.'); return null; }
-    await showPoke(card, null); return { id: ident(pick) };
   }
   // Yu-Gi-Oh!: the picture gives the card; the set code (text) gives the printing – and settles unsure matches
   let text = await ygoCodeText(c);
@@ -782,6 +858,11 @@ async function identify(c, { quiet = false, top = null, crop = null, vec = null,
   if (!pickT) { if (quiet && !sure) return null; pickT = best; }
   if (code) { const hit = await ygoLookup([code]); if (hit) { await showYgo(hit); return { id: ident(pickT) }; } }
   await showYgoCard(rec.my.cards[pickT.i]); return { id: ident(pickT) };
+}
+async function showPokeRow(pick, quiet) {
+  const card = await getJSON('https://api.tcgdex.net/v2/en/cards/' + encodeURIComponent(rec.mp.cards[pick.i][0])).catch(() => null);
+  if (!card) { if (!quiet) showError('Recognised the card but could not fetch its details – check your internet connection.'); return null; }
+  await showPoke(card, null); return { id: ident(pick) };
 }
 async function textScan(c) {           // the original text-only route
   let text = await ocr(prep(c)), found = detect(text);
@@ -1117,7 +1198,7 @@ async function autoLoop() {
     try {
       if (!rec.ready) { autoStat('Auto-scan: waiting for the card recogniser…'); await loadRec().catch(() => sleep(3000)); continue; }
       const c = grabVideo(), L = await locate(c, grabFrame()), b0 = L.top[0];
-      const present = !!L.card || (b0 && b0.s >= T.none);
+      const present = !!L.card || (b0 && b0.s >= .30);
       if (!present) {
         if (++empty >= 2) { shownVec = null; offered = false; }
         fused = null; fusedN = 0; prevT = null; streak = 0; unsureSince = 0; autoStat('Auto-scan: looking for a card…'); await sleep(60); continue;
@@ -1137,14 +1218,14 @@ async function autoLoop() {
       if (pickedFor) { shownVec = fv; pickedFor = null; continue; }
       const nm = (b.g === 'p' ? rec.mp.cards[b.i] : rec.my.cards[b.i])[1];
       const hint = !L.card && L.k >= 6 ? ' – move the card closer or centre it' : '';
-      autoStat(offered ? 'Auto-scan: not sure – click the right card on the right' : `Auto-scan: seeing ${nm} (${Math.round(b.s * 100)}%)${hint}`);
+      autoStat(offered ? 'Auto-scan: not sure – click the right card on the right' : b.s < T.ok ? 'Auto-scan: reading the card number…' : `Auto-scan: seeing ${nm} (${Math.round(b.s * 100)}%)${hint}`);
       if (Date.now() < tryAt) { await sleep(30); continue; }
       if (isSure(top) && streak < 2) continue;          // picture-only answers must agree on two steady frames
-      const res = await identify(c, { quiet: true, top, crop: L.crop, vec: fv, card: L.card });
+      const res = await identify(c, { quiet: true, top, crop: L.crop, vec: fv, card: L.card, streak });
       if (res) { shownVec = fv; unsureSince = 0; offered = false; continue; }
       // not confident yet: try again with the next frames (the number is re-read each time); after 2.5 s show the best guesses
       tryAt = Date.now() + 250; unsureSince = unsureSince || Date.now();
-      if (Date.now() - unsureSince > 2500 && !offered) { offered = true; renderImgChoice(top); autoStat('Auto-scan: not sure – click the right card on the right'); }
+      if (Date.now() - unsureSince > 2500 && !offered && b.s >= .45) { offered = true; renderImgChoice(top); autoStat('Auto-scan: not sure – click the right card on the right'); }
     } catch (e) { console.warn(e); await sleep(400); }
   }
 }
